@@ -5,7 +5,7 @@ description: 基于 i18next + react-i18next 的多语言方案，覆盖 20 种�
 
 # i18n 国际化
 
-面向多语种用户的 Web 控制台采用 i18next + react-i18next 国际化方案。语言资源按业务模块组织，切换实时生效并持久化到 localStorage，同步 HTML `lang` 与 `dir` 属性以支持 RTL 与无障碍识别。
+面向多语种用户的 Web 应用采用 i18next + react-i18next 国际化方案。
 
 ## 核心能力特性
 
@@ -29,33 +29,39 @@ src/i18n/
     └── ...
 ```
 
-| 文件 | 职责 |
-| --- | --- |
-| `constants.ts` | 声明 `AppLocale` 类型、`SUPPORTED_LOCALES`、`DEFAULT_LOCALE`、`LANGUAGE_STORAGE_KEY` |
-| `index.ts` | 读取初始语言、注册资源、初始化 i18next、绑定 `languageChanged` 副作用、导出单例 |
-| `locales/*.ts` | 单一语言的全部翻译资源，键结构与默认语言保持一致 |
-
 ## 2. 语言清单与元数据
 
-每种语言的元数据由 `AppLocale` 接口约束，涵盖 i18next 代码、菜单名、存储键、HTML lang 与文本方向：
+每种语言的元数据由 `AppLocale` 接口约束，涵盖 i18next 语言代码、菜单显示名、HTML lang 与文本方向：
 
 ```ts
 export interface AppLocale {
-  code: string;         // i18next 语言代码
-  label: string;        // 语言切换菜单中显示的本地化名称
-  storageKey: string;   // localStorage 持久化的语言代码
-  htmlLang: string;     // HTML lang 属性值（BCP 47）
-  dir: 'ltr' | 'rtl';   // 文本方向
+  code: string;
+  label: string;
+  htmlLang: string;
+  dir: 'ltr' | 'rtl';
 }
 ```
 
-设计要点：`code` 与 `storageKey` 分离便于未来与 `navigator.language` 解耦；`htmlLang` 用脚本子标签（`zh-Hans`/`zh-Hant`）避免繁简歧义；`dir` 仅阿拉伯语为 `rtl`。
+`constants.ts` 集中声明语言清单与常量：
 
-`SUPPORTED_LOCALES` 以 `as const` 声明为只读元组，数组顺序即菜单展示顺序，默认语言 `DEFAULT_LOCALE = 'zh-CN'`，存储键 `LANGUAGE_STORAGE_KEY = 'app-language'`。当前 20 种语言含简繁中文、英、阿、孟、德、西、法、印地、印尼、意、日、韩、挪、荷、葡、俄、土、泰、越，仅 `ar` 为 `rtl`。
+```ts
+export const SUPPORTED_LOCALES = [
+  { code: 'zh-CN', label: '简体中文', htmlLang: 'zh-Hans', dir: 'ltr' },
+  { code: 'zh-TW', label: '繁體中文', htmlLang: 'zh-Hant', dir: 'ltr' },
+  { code: 'en', label: 'English', htmlLang: 'en', dir: 'ltr' },
+  { code: 'ar', label: 'العربية', htmlLang: 'ar', dir: 'rtl' },
+  // ... 其余 16 种
+] as const satisfies readonly AppLocale[];
+
+export const DEFAULT_LOCALE = 'zh-CN';
+export const LANGUAGE_STORAGE_KEY = 'app-language';
+```
+
+设计要点：`code` 同时用于资源映射、`changeLanguage` 调用与 localStorage 持久化值；`htmlLang` 用脚本子标签（`zh-Hans`/`zh-Hant`）避免繁简歧义；`dir` 仅阿拉伯语为 `rtl`；数组顺序即菜单展示顺序。当前共 20 种语言，完整清单与支持分级见 7.3。
 
 ## 3. 初始化流程
 
-`initI18n()` 在模块求值时一次性执行，确保首帧即可读取翻译：
+初始化在 `index.ts` 模块求值时执行一次，确保首帧即可读取翻译：
 
 ```mermaid
 sequenceDiagram
@@ -64,16 +70,75 @@ sequenceDiagram
     participant DOM as document.documentElement
 
     I18n->>LS: 读取 app-language
-    alt 合法则采用，否则回退 DEFAULT_LOCALE
+    alt 存储值合法
+        LS-->>I18n: 返回存储的语言代码
+    else 非法值或读取异常
+        I18n->>I18n: 采用 DEFAULT_LOCALE
     end
     I18n->>I18n: i18n.init(resources, lng, fallbackLng)
     I18n->>DOM: syncHtmlLang 同步 lang/dir
     I18n->>I18n: 注册 languageChanged 监听
 ```
 
-初始语言由 `getInitialLanguage` 从 localStorage 恢复并校验，非法值或读取异常回退默认语言；SSR 通过 `typeof window === 'undefined'` 短路。init 关键配置：`resources` 全量注入避免首帧空白；`fallbackLng: 'zh-CN'` 缺失键回退；`interpolation.escapeValue: false` 避免与 React 双重转义；`returnNull: false` 便于排查缺失键。
+核心实现：
 
-初始化同步一次 HTML 属性，并通过 `i18n.on('languageChanged')` 监听切换，届时写入 localStorage 并调用 `syncHtmlLang` 更新 `<html lang>` 与 `<html dir>`。localStorage 读写均 try/catch 以兼容隐私模式。
+```ts
+import i18n from 'i18next';
+import { initReactI18next } from 'react-i18next';
+import { DEFAULT_LOCALE, LANGUAGE_STORAGE_KEY, SUPPORTED_LOCALES } from './constants';
+import ar from './locales/ar';
+import en from './locales/en';
+import zhCN from './locales/zh-CN';
+// ... 其余语言资源
+
+const resources = {
+  'zh-CN': { translation: zhCN },
+  en: { translation: en },
+  ar: { translation: ar },
+  // ... 其余语言
+};
+
+const getInitialLanguage = () => {
+  if (typeof window === 'undefined') return DEFAULT_LOCALE;
+  try {
+    const stored = window.localStorage.getItem(LANGUAGE_STORAGE_KEY);
+    return SUPPORTED_LOCALES.find((l) => l.code === stored)?.code ?? DEFAULT_LOCALE;
+  } catch {
+    return DEFAULT_LOCALE;
+  }
+};
+
+const syncHtmlLang = (code: string) => {
+  if (typeof document === 'undefined') return;
+  const locale = SUPPORTED_LOCALES.find((l) => l.code === code);
+  if (!locale) return;
+  document.documentElement.lang = locale.htmlLang;
+  document.documentElement.dir = locale.dir;
+};
+
+i18n.use(initReactI18next).init({
+  resources,
+  lng: getInitialLanguage(),
+  fallbackLng: DEFAULT_LOCALE,
+  interpolation: { escapeValue: false },
+  returnNull: false,
+});
+
+syncHtmlLang(i18n.language);
+
+i18n.on('languageChanged', (code) => {
+  syncHtmlLang(code);
+  try {
+    window.localStorage.setItem(LANGUAGE_STORAGE_KEY, code);
+  } catch {
+    // 隐私模式等场景存储不可用，跳过持久化
+  }
+});
+
+export default i18n;
+```
+
+配置要点：`resources` 全量注入，避免异步加载导致的首帧空白；`fallbackLng` 使缺失键回退默认语言；`interpolation.escapeValue: false` 因 React 已对插值内容转义，避免双重转义；`returnNull: false` 禁止 null 作为翻译结果，缺失键回退键名便于排查。`languageChanged` 监听在切换时完成 localStorage 写入与 HTML 属性同步。
 
 ## 4. 翻译资源组织
 
@@ -81,10 +146,10 @@ sequenceDiagram
 
 ```ts
 const zhCN = {
-  common: { save: '保存', cancel: '取消' },        // 跨模块复用
-  nav: { home: '首页', 'basic-data': '基础数据' },  // 键名与菜单 id 对齐
-  routes: { '/basic-data/shift': '班次管理' },      // 键名为路由 path
-  home: { incDecAdd: '加{{n}}人' },                 // 业务模块，支持插值
+  common: { save: '保存', cancel: '取消' },
+  nav: { home: '首页', 'basic-data': '基础数据' },
+  routes: { '/basic-data/shift': '班次管理' },
+  home: { incDecAdd: '加{{n}}人' },
 };
 ```
 
@@ -97,9 +162,9 @@ const zhCN = {
 ```tsx
 const { t } = useTranslation();
 
-t('app.loadingTitle');                       // 基础翻译
-t('home.incDecAdd', { n: flag });            // 变量插值
-t(`nav.${menu.id}`, { defaultValue: menu.title }); // 动态键 + 兜底
+t('app.loadingTitle');
+t('home.incDecAdd', { n: flag });
+t(`nav.${menu.id}`, { defaultValue: menu.title });
 ```
 
 语言切换通过 `i18n.changeLanguage(code)` 触发 `languageChanged` 事件，自动完成持久化与 HTML 属性同步，所有使用 `useTranslation` 的组件自动重渲染。语言切换器读取 `SUPPORTED_LOCALES` 渲染菜单，当前语言通过 `i18n.language` 读取。
@@ -110,7 +175,7 @@ t(`nav.${menu.id}`, { defaultValue: menu.title }); // 动态键 + 兜底
 
 ## 7. 本地化格式与语言策略
 
-文本翻译之外，国际化还涉及 locale 敏感格式化（日期、货币、数字）、同语言跨地区变体、以及翻译完整度分级。这三点决定多语言产品是否“地道”而非仅“可读”。
+文本翻译之外，国际化还涉及 locale 敏感格式化（日期、货币、数字）、同语言跨地区变体与翻译完整度分级。
 
 ### 7.1 日期、货币与数字格式化
 
@@ -128,8 +193,8 @@ i18next 只管文案翻译，不处理 locale 敏感的数据格式化。日期�
 
 推荐方案按场景选择工具，统一由 `i18n.language` 驱动：
 
-- **日期/时间**：继续使用 `date-fns`，token 模板（`format(date, 'yyyy-MM-dd')`）表达力强；需要严格跟随 locale 格式时用 `intlFormat` 委托 Intl 处理。需建立语言代码到 date-fns locale 模块的映射，语言切换时同步加载。
-- **货币/数字/百分比**：统一走 `Intl.NumberFormat`，原生覆盖货币符号位置、千分位分隔符、阿拉伯数字等差异，零依赖。
+- **日期/时间**：继续使用 `date-fns`，token 模板（`format(date, 'yyyy-MM-dd')`）可显式控制输出格式；需严格跟随 locale 习惯格式时用 `intlFormat` 委托 Intl 处理。需建立语言代码到 date-fns locale 模块的映射，并覆盖全部支持语言。
+- **货币/数字/百分比**：统一走 `Intl.NumberFormat`，原生覆盖货币符号位置、千分位与小数分隔符、数字书写系统（阿拉伯语为 ٠١٢٣）等差异，零依赖。
 - **相对时间**：`Intl.RelativeTimeFormat`（如“3 天前”）。
 
 封装工具函数统一读取当前语言：
@@ -137,19 +202,22 @@ i18next 只管文案翻译，不处理 locale 敏感的数据格式化。日期�
 ```ts
 import i18n from '@/i18n';
 import { format, intlFormat } from 'date-fns';
+import type { Locale } from 'date-fns';
 import { zhCN, enUS, ja, ko } from 'date-fns/locale';
 
-const dateLocaleMap = { 'zh-CN': zhCN, en: enUS, ja, ko } as const;
+const dateLocaleMap: Record<string, Locale> = {
+  'zh-CN': zhCN,
+  en: enUS,
+  ja,
+  ko,
+};
 
-// 日期：date-fns + locale，PPP 自动跟随语言习惯（如 zh-CN → 2026年7月24日，en → July 24th, 2026）
 export const formatDate = (d: Date, fmt: string = 'PPP') =>
-  format(d, fmt, { locale: dateLocaleMap[i18n.language as keyof typeof dateLocaleMap] ?? enUS });
+  format(d, fmt, { locale: dateLocaleMap[i18n.language ?? 'zh-CN'] ?? zhCN });
 
-// 日期：委托 Intl，严格跟随 locale 习惯
 export const formatDateLocale = (d: Date, opts?: Intl.DateTimeFormatOptions) =>
   intlFormat(d, opts ?? { dateStyle: 'medium' }, { locale: i18n.language });
 
-// 货币/数字：Intl 原生处理
 export const formatCurrency = (v: number, currency = 'CNY') =>
   new Intl.NumberFormat(i18n.language, { style: 'currency', currency }).format(v);
 
@@ -157,42 +225,44 @@ export const formatNumber = (v: number, opts?: Intl.NumberFormatOptions) =>
   new Intl.NumberFormat(i18n.language, opts).format(v);
 ```
 
+`PPP` 为 date-fns 的本地化日期 token，输出随 locale 变化（`zh-CN` 输出 `2026年7月24日`，`en` 输出 `July 24th, 2026`）。`dateLocaleMap` 需为全部支持语言提供条目，未命中或语言未初始化时回退 `zhCN`，与 `fallbackLng` 的回退基准保持一致。
+
 ### 7.2 跨地区语言变体
 
-当前语言代码为语言级（`en`、`fr`），仅中文区分简繁与地区（`zh-CN`/`zh-TW`），不支持同语言多地区变体（`en-US` vs `en-GB`）。BCP 47 标签结构为 `language-Script-REGION`，同语言跨地区的差异分两层：文案层（color/colour）差异小，格式层（日期顺序、货币默认值、度量单位）差异显著——地区变体的价值在格式层。
+当前语言代码为语言级（`en`、`fr`），仅中文区分简繁与地区（`zh-CN`/`zh-TW`），不支持同语言多地区变体（`en-US` vs `en-GB`）。BCP 47 标签结构为 `language-Script-REGION`，同语言跨地区的差异分两层：文案层（color/colour）差异小，格式层（日期顺序、货币默认值、度量单位）差异显著。
 
 引入时采用“文案按语言级共享、格式按地区级精确”：`en` 一份资源覆盖所有英语地区，仅差异显著的键拆分；`fallbackLng` 按语言映射使地区变体回退语言级（`'en-GB': ['en']`），地区资源文件只含差异键。是否引入取决于业务覆盖区域——仅单一英语市场时语言级 `en` 足够，需同时服务英美且对格式敏感（财务、订单）时按地区拆分。
 
 ### 7.3 语言支持分级
 
-| 语言 | 中文 | 代码 | 级别 | 原因 |
+| 显示名 | 中文名 | 代码 | 级别 | 原因 |
 | --- | --- | --- | --- | --- |
 | 简体中文 | 中文 | zh-CN | L1 | 开发与产品默认语言，所有翻译的数据源与最终回退基准 |
 | English | 英语 | en | L1 | 使用人口与覆盖范围最广的国际通用语，非母语用户默认备选 |
 | 繁體中文 | 繁体中文 | zh-TW | L2 | 繁体中文用户群，与简中文案高度共通，维护成本低 |
 | Français | 法语 | fr | L2 | 跨欧洲、非洲、北美多洲通用，使用人口超 3 亿 |
-| Español | 西班牙语 | es | L2 | 覆盖西班牙与拉美，使用国家数仅次于英语 |
+| Español | 西班牙语 | es | L2 | 覆盖西班牙与拉美约 20 国，拉美多数国家的官方语言 |
 | Русский | 俄语 | ru | L2 | 覆盖俄罗斯及中亚、东欧广大地区，区域通用语 |
-| العربية | 阿拉伯语 | ar | L2 | 覆盖中东与北非 20 余国，唯一 RTL 语言，兼作布局验证 |
-| Deutsch | 德语 | de | L2 | 中欧通用语，德国、奥地利、瑞士等多国官方语言 |
+| العربية | 阿拉伯语 | ar | L2 | 覆盖中东与北非 20 余国，支持语言中唯一的 RTL 语言，兼作 RTL 布局验证 |
+| Deutsch | 德语 | de | L2 | 中欧主要语言，德国、奥地利、瑞士等多国官方语言 |
 | Português | 葡萄牙语 | pt | L2 | 覆盖葡萄牙与巴西，跨欧、美、非三洲，南美使用人口最多 |
-| 日本語 | 日语 | ja | L3 | 东亚重要语言，日本为主要经济体 |
+| 日本語 | 日语 | ja | L3 | 日本官方语言，日本为主要经济体 |
 | 한국어 | 韩语 | ko | L3 | 朝鲜半岛通用，韩国为主要经济体 |
 | हिन्दी | 印地语 | hi | L3 | 印度使用人口最多的语言，覆盖印度北部 |
 | Italiano | 意大利语 | it | L3 | 意大利及瑞士意大利语区官方语言 |
-| Türkçe | 土耳其语 | tr | L3 | 土耳其官方语言，中亚部分国家可理解 |
+| Türkçe | 土耳其语 | tr | L3 | 土耳其与塞浦路斯官方语言，巴尔干部分地区通行 |
 | Bahasa Indonesia | 印尼语 | id | L3 | 印尼官方语言，东南亚使用人口最多 |
 | Tiếng Việt | 越南语 | vi | L3 | 越南官方语言 |
 | বাংলা | 孟加拉语 | bn | L4 | 孟加拉国国语，使用人口多但地区集中 |
 | ไทย | 泰语 | th | L4 | 泰国官方语言，使用区域集中 |
-| Norsk | 挪威语 | nb | L4 | 挪威官方语言，使用人口少 |
+| Norsk | 挪威语 | nb | L4 | 挪威两种书面官方语言之一（Bokmål），使用人口少 |
 | Nederlands | 荷兰语 | nl | L4 | 荷兰与比利时弗拉芒区官方语言，使用区域集中 |
 
-落地方式：`AppLocale` 增加 `tier: 'L1' | 'L2' | 'L3' | 'L4'` 字段；`fallbackLng` 按语言映射使 L2/L3/L4 优先回退同语系 L1（如 `ja → en` 而非 `→ zh-CN`），减少跨语系跳变；菜单按 `tier` 标注，L4 标“预览”；CI 以 L1 键集合为基准校验各语言完整度，低于阈值降级或阻断发布。分级随翻译完成度与市场优先级动态调整。
+落地方式：`AppLocale` 增加 `tier: 'L1' | 'L2' | 'L3' | 'L4'` 字段；`fallbackLng` 按语言映射使非中文语言优先回退英语（如 `ja → en` 而非 `→ zh-CN`），缺失键对非中文用户更易理解；菜单按 `tier` 标注，L4 标“预览”；CI 以 L1 键集合为基准校验各语言完整度，低于阈值降级或阻断发布。分级随翻译完成度与市场优先级动态调整。
 
 ### 7.4 Intl API 的使用
 
-当前项目未使用任何 Intl API。Intl（ECMA-402）是浏览器原生国际化能力集，与 i18next 分工：i18next 管文案翻译，Intl 管 locale 敏感运算，两者以 `i18n.language`（合法 BCP 47 标签）桥接，原生内置零依赖。
+当前项目未使用任何 Intl API。Intl（ECMA-402）是浏览器原生国际化能力集，与 i18next 分工：i18next 管文案翻译，Intl 管 locale 敏感运算，两者以 `i18n.language`（合法 BCP 47 标签）桥接。
 
 | API | 用途 | 场景 |
 | --- | --- | --- |
@@ -205,7 +275,7 @@ export const formatNumber = (v: number, opts?: Intl.NumberFormatOptions) =>
 | `Intl.DisplayNames` | 语言/地区/货币显示名 | 语言菜单 |
 | `Intl.Locale` | locale 标签解析 | 提取 region |
 
-格式化类由 Intl 承担。复数需两者协作：i18next 复数规则由 `Intl.PluralRules` 驱动，资源键按 `_one`/`_other`（及部分语言 `_few`/`_many`）后缀提供变体。排序用 `Intl.Collator(lng, { numeric: true })` 避免 `'item10'` 排在 `'item2'` 前。建议 Intl 作格式化统一底座，以 `i18n.language` 驱动，避免各模块硬编码 locale；Node.js 早期版本需 full-icu，浏览器无此问题。
+格式化类由 Intl 承担。复数需两者协作：i18next 复数规则由 `Intl.PluralRules` 驱动，资源键按 `_one`/`_other`（及部分语言 `_few`/`_many`）后缀提供变体。排序用 `Intl.Collator(lng, { numeric: true })` 避免 `'item10'` 排在 `'item2'` 前。建议 Intl 作格式化统一底座，以 `i18n.language` 驱动，避免各模块硬编码 locale；Node.js 13 之前需安装 full-icu 才有完整 locale 数据，Node.js 13+ 与现代浏览器均默认内置。
 
 ## 8. 新增语言步骤
 
@@ -219,15 +289,15 @@ export const formatNumber = (v: number, opts?: Intl.NumberFormatOptions) =>
 **必须遵守**
 
 - 所有语言文件键结构必须一致，缺失键将回退造成混合语言显示。
-- `SUPPORTED_LOCALES` 必须 `as const` 声明，保证 `dir` 为字面量联合类型。
-- HTML lang 必须使用 BCP 47 值（`zh-Hans`/`zh-Hant` 而非 `zh-CN`/`zh-TW`），避免繁简歧义。
+- `SUPPORTED_LOCALES` 以 `as const satisfies readonly AppLocale[]` 声明，既保留 `code` 字面量联合类型供类型推导，又保证元数据符合 `AppLocale` 结构。
+- HTML lang 必须用脚本子标签（`zh-Hans`/`zh-Hant`）而非地区子标签（`zh-CN`/`zh-TW`）标识简繁：脚本子标签直接声明书写体系，屏幕阅读器无需按地区推断。
 - `syncHtmlLang` 与 `getInitialLanguage` 必须 SSR 守卫（`typeof window/document === 'undefined'`）。
 
 **最佳实践**
 
 - 动态键名（菜单、路由标题）传 `defaultValue` 兜底，避免显示原始 key。
 - 通用按钮收敛到 `common` 命名空间，避免各模块重复定义。
-- 插值变量名语义化（`{{count}}` 而非 `{{0}}`），便于翻译人员理解上下文。
+- 插值变量名语义化（`{{userName}}` 而非 `{{0}}`），便于翻译人员理解上下文；`{{count}}` 为 i18next 复数保留变量，会触发 `_one`/`_other` 键查找，仅在需要复数形态时使用。
 - CSS 布局优先逻辑属性（`margin-inline-*`），自动适配 RTL。
 - localStorage 访问必须 try/catch，隐私模式静默降级默认语言。
 
