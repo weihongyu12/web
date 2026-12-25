@@ -255,7 +255,7 @@ UserKey: param:key:loginInfo:zyd0214999218:WECHAT:b46bf79b
 - 健康数据
 
 :::warning[注意]
-密码仅限在请求时作为参数使用，响应参数不应该包含密码相关字段。在数据库，密码字段推荐使用 Bcrypt 算法 或者 PBKDF2 算法进行存储。
+密码仅限在请求时作为参数使用，响应参数不应该包含密码相关字段。在数据库，密码字段由服务端使用 Argon2id 算法（PHC 标识为 `argon2id`）进行存储。密码在浏览器端经哈希后再加密传输，服务端不接触密码明文，处理方式见[敏感数据加密](/docs/features/encrypt/)。
 :::
 
 :::tip[正面例子 👍]
@@ -263,7 +263,7 @@ UserKey: param:key:loginInfo:zyd0214999218:WECHAT:b46bf79b
 {
   "name": "李承勇",
   "idNumber": "RKGJ2oqWrHUhbV0YggJhCU3lZOD5H3/+vR944hOozl4=",
-  "password": "5wlvu+Ye7TC33MT3VKxU6neaTpPk5EvfuGs+8a7zRLc="
+  "password": "SrEeLJOHg47GVOhQKz/11RdofHC0+5tdswV1qWYDyaRo0B0VhV4XrrNdBKVVCVRaRZgV4Qi2bB9x4FogVX9KDhNwuDggz4+TRlO0kPbfG5qR65xkox10xhVwDzlf08D4DEaNTFxy2kUP9Mz3AXOD8M6DKay25ugeLzbDepsG26gdajHOgHOiPVeJa92VN3roKo7J2rW/uml6CPtk9g5jZXw="
 }
 ```
 :::

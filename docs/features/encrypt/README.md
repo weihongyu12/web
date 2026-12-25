@@ -1584,6 +1584,912 @@ export const fetchSensitiveData = async () => {
 };
 ```
 
+### 密码字段的传输
+
+密码字段在混合加密的基础上增加一层处理：浏览器端先对密码做一次带固定盐的 PBKDF2 哈希，再将哈希值与时间戳、随机数一起加密后传输，服务端解密后得到的是哈希值而不是密码明文。该做法参照微信小程序安全键盘的接口传输方式，区别在于微信将哈希值直接保存并用于比对，本方案要求服务端对收到的哈希值再做一次 Argon2id 后入库。
+
+职责划分如下：
+
+- **浏览器端**：计算 `hex(PBKDF2-SHA256(密码, 应用级固定盐, 600000 次迭代, 256 位))`，使用 Web Crypto API 的 `crypto.subtle.deriveBits` 实现，不引入第三方哈希库。固定盐为应用级常量，不同应用使用不同的值。
+- **服务端**：解密后依次校验时间戳与随机数，再对收到的 `password` 做 Argon2id（每用户随机盐，OWASP 最低参数 m=19456、t=2、p=1）后入库，登录时以 Argon2id 比对。
+
+浏览器端的哈希只用于避免密码明文出现在传输链路中，不属于密码存储，入库前必须由服务端完成 Argon2id 计算。哈希值与随机数采用十六进制编码，与微信安全键盘 `pbkdf_hmac_hex` 的输出形式一致。哈希值的编码方式在上线后不可更改：Argon2id 的输入是编码后的文本，编码改变后同一密码得到的字符串随之改变，已入库的记录将无法通过比对。
+
+加密前的明文包示例如下，`password` 为浏览器端哈希值：
+
+```json
+{
+  "password": "66227788e7c408db4e70db212e3eb8f792a229108b23d3e49604f6c46f2386b2",
+  "timestamp": 1763126400,
+  "nonce": "69c68d92dd7353223bb1f9c44bc84c4f"
+}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `password` | 密码经 PBKDF2-SHA256 计算得到的结果，256 位，以 64 个十六进制字符表示 |
+| `timestamp` | 浏览器端发出请求时的时间，单位为秒 |
+| `nonce` | 每次请求随机生成的 16 字节随机数，以 32 个十六进制字符表示 |
+
+```mermaid
+sequenceDiagram
+    participant 前端
+    participant 后端
+
+    前端->>前端: 1. 使用应用级固定盐对密码做 PBKDF2-SHA256 哈希
+    前端->>前端: 2. 组装明文包（password、timestamp、nonce）
+    前端->>后端: 3. 请求服务端 RSA 公钥
+    后端-->>前端: 4. 返回 RSA 公钥 (SERVER_PUBLIC_KEY)
+    前端->>前端: 5. 使用 encryptForServer 加密明文包，得到 EncryptedPayload
+    前端->>后端: 6. 发送登录或注册请求，password 字段为 EncryptedPayload
+    后端->>后端: 7. 解密得到明文包
+    后端->>后端: 8. 校验 timestamp 与服务器时间的差值是否在 60 秒内
+    后端->>后端: 9. 校验 nonce 是否首次出现
+    后端->>后端: 10. 对 password 做 Argon2id 后入库或比对
+```
+
+#### 前端实现
+
+```ts
+import {
+  importServerPublicKey,
+  encryptForServer,
+  type EncryptedPayload,
+} from '@/utils/crypto';
+
+// 应用级固定盐，不同应用应使用不同的值
+const PASSWORD_SALT = new TextEncoder().encode('example-app-password-salt');
+const PBKDF2_ITERATIONS = 600_000;
+
+const toHex = (bytes: Uint8Array): string =>
+  Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+
+type PasswordPayload = {
+  password: string; // 密码经 PBKDF2-SHA256 后的十六进制字符串
+  timestamp: number; // 当前时间，单位为秒
+  nonce: string; // 16 字节随机数的十六进制字符串
+};
+
+export const hashPassword = async (password: string): Promise<string> => {
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits'],
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: PASSWORD_SALT, iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' },
+    keyMaterial,
+    256,
+  );
+  return toHex(new Uint8Array(bits));
+};
+
+export const buildPasswordPayload = async (password: string): Promise<PasswordPayload> => ({
+  password: await hashPassword(password),
+  timestamp: Math.floor(Date.now() / 1000),
+  nonce: toHex(crypto.getRandomValues(new Uint8Array(16))),
+});
+
+export const encryptPasswordForServer = async (password: string): Promise<EncryptedPayload> => {
+  const response = await fetch('/api/server-public-key');
+  const { publicKey } = await response.json();
+  const serverPublicKey = await importServerPublicKey(publicKey);
+  return encryptForServer(await buildPasswordPayload(password), serverPublicKey);
+};
+```
+
+#### 后端实现
+
+各框架示例接收请求体中的 `password`（`EncryptedPayload` 对象），经上文的 `decryptClientData` 解密得到明文包，随后依次完成时间戳校验、随机数去重与 Argon2id 计算。随机数去重依赖缓存，多实例部署时缓存需在所有实例间共享（如 Redis），缓存 TTL 与时间窗口保持一致。示例中的用户表读写（`UserRepository`，或含 `username`、`email`、`password_hash` 字段的 `User` 模型）需按实际项目实现。
+
+<Tabs>
+<TabItem value="password-nestjs" label="NestJS" default>
+
+:::info[依赖安装]
+```bash
+npm install ioredis
+```
+
+随机数去重使用 `ioredis`，NestJS 官方文档的 Redis 传输器同样基于该客户端。Argon2id 使用 Node.js 内置的 `node:crypto`（`argon2` 与 `argon2Sync` 自 Node.js v24.7.0 起提供），无需引入第三方包。该接口只返回派生密钥，既不生成 PHC 格式字符串，也没有提供校验函数，示例按 `$argon2id$v=19$m=19456,t=2,p=1$盐$哈希` 的结构自行拼接，校验时按入库串中记录的参数与盐重新计算并比对。
+:::
+
+<Tabs>
+<TabItem value="password-nestjs-service" label="Service">
+
+```typescript
+import { Inject, Injectable } from '@nestjs/common';
+import { Redis } from 'ioredis';
+import { argon2, randomBytes, timingSafeEqual } from 'node:crypto';
+import { EncryptionService } from '../encryption/encryption.service';
+import { REDIS_CLIENT } from '../redis/redis.module';
+
+export interface EncryptedPayload {
+  encryptedAesKey: string;
+  encryptedData: string;
+  iv: string;
+}
+
+interface PasswordPayload {
+  password: string;
+  timestamp: number;
+  nonce: string;
+}
+
+export interface UserRepository {
+  create(email: string, passwordHash: string): Promise<void>;
+  findPasswordHashByUsername(username: string): Promise<string | null>;
+}
+
+interface Argon2Parameters {
+  memory: number;
+  passes: number;
+  parallelism: number;
+  tagLength: number;
+}
+
+// 参数取 OWASP 建议的最低配置：内存 19456 KiB、2 次迭代、并行度 1
+const ARGON2_PARAMETERS: Argon2Parameters = {
+  memory: 19456,
+  passes: 2,
+  parallelism: 1,
+  tagLength: 32,
+};
+const PHC_PREFIX = `$argon2id$v=19$m=${ARGON2_PARAMETERS.memory},t=${ARGON2_PARAMETERS.passes},p=${ARGON2_PARAMETERS.parallelism}$`;
+
+// PHC 格式使用不带填充的 Base64
+const toPhcBase64 = (bytes: Buffer): string => bytes.toString('base64').replace(/=+$/, '');
+
+// 采用异步版本，避免 Argon2id 的计算阻塞事件循环
+const deriveArgon2id = (
+  message: string,
+  nonce: Buffer,
+  { memory, passes, parallelism, tagLength }: Argon2Parameters,
+): Promise<Buffer> =>
+  new Promise((resolve, reject) => {
+    argon2(
+      'argon2id',
+      { message, nonce, memory, passes, parallelism, tagLength },
+      (err, derivedKey) => (err ? reject(err) : resolve(derivedKey)),
+    );
+  });
+
+@Injectable()
+export class PasswordService {
+  private static readonly MAX_CLOCK_SKEW_SECONDS = 60;
+
+  constructor(
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
+    private readonly encryptionService: EncryptionService,
+  ) {}
+
+  // 解密并校验密码字段，返回可用于 Argon2id 计算的哈希值
+  async resolvePassword(payload: EncryptedPayload): Promise<string> {
+    const data = this.encryptionService.decryptClientData(
+      payload.encryptedAesKey,
+      payload.encryptedData,
+      payload.iv,
+    ) as PasswordPayload;
+
+    if (Math.abs(Math.floor(Date.now() / 1000) - data.timestamp) > PasswordService.MAX_CLOCK_SKEW_SECONDS) {
+      throw new Error('请求已过期');
+    }
+
+    // NX 保证并发下只有一个请求写入成功，返回 null 说明 nonce 已被使用
+    const isFirstUse = await this.redis.set(
+      `password:nonce:${data.nonce}`,
+      '1',
+      'EX',
+      PasswordService.MAX_CLOCK_SKEW_SECONDS,
+      'NX',
+    );
+    if (isFirstUse === null) {
+      throw new Error('请求重复提交');
+    }
+
+    return data.password;
+  }
+
+  // 盐随机生成，与计算结果一起按 PHC 格式拼接入库
+  async hashPassword(hashedPassword: string): Promise<string> {
+    const salt = randomBytes(16);
+    const derivedKey = await deriveArgon2id(hashedPassword, salt, ARGON2_PARAMETERS);
+    return `${PHC_PREFIX}${toPhcBase64(salt)}$${toPhcBase64(derivedKey)}`;
+  }
+
+  // 按入库串中记录的参数与盐重新计算，再做常量时间比对
+  async verifyPassword(storedHash: string, hashedPassword: string): Promise<boolean> {
+    const [, algorithm, , parameterText, salt, expectedKey] = storedHash.split('$');
+    const parameters: Record<string, string> = Object.fromEntries(
+      parameterText.split(',').map((item) => item.split('=')),
+    );
+    const expected = Buffer.from(expectedKey, 'base64');
+    const derivedKey = await deriveArgon2id(hashedPassword, Buffer.from(salt, 'base64'), {
+      memory: Number(parameters.m),
+      passes: Number(parameters.t),
+      parallelism: Number(parameters.p),
+      tagLength: expected.length,
+    });
+    return timingSafeEqual(derivedKey, expected);
+  }
+}
+```
+
+</TabItem>
+<TabItem value="password-nestjs-controller" label="Controller">
+
+```typescript
+import {
+  Body,
+  Controller,
+  HttpException,
+  HttpStatus,
+  Post,
+} from '@nestjs/common';
+import { EncryptedPayload, PasswordService, UserRepository } from './password.service';
+
+@Controller('api/auth')
+export class AuthController {
+  constructor(
+    private readonly passwordService: PasswordService,
+    private readonly userRepository: UserRepository,
+  ) {}
+
+  @Post('register')
+  async register(
+    @Body() body: { email: string; agreeTerms: boolean; password: EncryptedPayload },
+  ) {
+    let passwordHash: string;
+    try {
+      const hashedPassword = await this.passwordService.resolvePassword(body.password);
+      passwordHash = await this.passwordService.hashPassword(hashedPassword);
+    } catch {
+      throw new HttpException('注册请求无效', HttpStatus.BAD_REQUEST);
+    }
+
+    await this.userRepository.create(body.email, passwordHash);
+    return { success: true };
+  }
+
+  @Post('login')
+  async login(
+    @Body() body: { username: string; password: EncryptedPayload; remember: boolean },
+  ) {
+    let hashedPassword: string;
+    try {
+      hashedPassword = await this.passwordService.resolvePassword(body.password);
+    } catch {
+      throw new HttpException('登录请求无效', HttpStatus.BAD_REQUEST);
+    }
+
+    const storedHash = await this.userRepository.findPasswordHashByUsername(body.username);
+    const verified =
+      storedHash !== null &&
+      (await this.passwordService.verifyPassword(storedHash, hashedPassword));
+    if (!verified) {
+      throw new HttpException('账号或密码错误', HttpStatus.UNAUTHORIZED);
+    }
+
+    // 此处生成认证 token 并返回
+    return { success: true };
+  }
+}
+```
+
+</TabItem>
+<TabItem value="password-nestjs-module" label="Module">
+
+```typescript
+import { Global, Module } from '@nestjs/common';
+import { Redis } from 'ioredis';
+
+export const REDIS_CLIENT = Symbol('REDIS_CLIENT');
+
+@Global()
+@Module({
+  providers: [
+    {
+      provide: REDIS_CLIENT,
+      // ioredis 在实例化后自动连接
+      useFactory: () => new Redis(process.env.REDIS_URL ?? 'redis://localhost:6379'),
+    },
+  ],
+  exports: [REDIS_CLIENT],
+})
+export class RedisModule {}
+```
+
+</TabItem>
+</Tabs>
+
+</TabItem>
+<TabItem value="password-springboot" label="Spring Boot">
+
+:::info[依赖安装]
+`Argon2PasswordEncoder` 位于 `spring-security-crypto`，依赖 Bouncy Castle（`bcprov-jdk18on`）提供的 Argon2 实现；随机数去重使用 `spring-boot-starter-data-redis`。
+:::
+
+<Tabs>
+<TabItem value="password-springboot-service" label="Service">
+
+```java
+// model/EncryptedPayload.java
+package com.example.auth.model;
+
+public record EncryptedPayload(String encryptedAesKey, String encryptedData, String iv) {}
+
+// repository/UserRepository.java
+package com.example.auth.repository;
+
+public interface UserRepository {
+    void create(String email, String passwordHash);
+
+    String findPasswordHashByUsername(String username);
+}
+```
+
+```java
+// service/PasswordService.java
+package com.example.auth.service;
+
+import com.example.auth.model.EncryptedPayload;
+import com.example.encryption.service.EncryptionService;
+import lombok.RequiredArgsConstructor;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.security.crypto.argon2.Argon2PasswordEncoder;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.stereotype.Service;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Map;
+
+@Service
+@RequiredArgsConstructor
+public class PasswordService {
+
+    private static final long MAX_CLOCK_SKEW_SECONDS = 60;
+
+    private final EncryptionService encryptionService;
+    private final StringRedisTemplate redisTemplate;
+
+    // 构造参数依次为盐长度、哈希长度、并行度、内存（KiB）、迭代次数
+    private final PasswordEncoder passwordEncoder = new Argon2PasswordEncoder(16, 32, 1, 19456, 2);
+
+    @SuppressWarnings("unchecked")
+    public String resolvePassword(EncryptedPayload payload) {
+        Map<String, Object> data = (Map<String, Object>) encryptionService.decryptClientData(
+                payload.encryptedAesKey(), payload.encryptedData(), payload.iv());
+
+        long timestamp = ((Number) data.get("timestamp")).longValue();
+        if (Math.abs(Instant.now().getEpochSecond() - timestamp) > MAX_CLOCK_SKEW_SECONDS) {
+            throw new IllegalArgumentException("请求已过期");
+        }
+
+        // setIfAbsent 仅在键不存在时写入，返回 false 说明 nonce 已被使用
+        Boolean isFirstUse = redisTemplate.opsForValue().setIfAbsent(
+                "password:nonce:" + data.get("nonce"), "1", Duration.ofSeconds(MAX_CLOCK_SKEW_SECONDS));
+        if (!Boolean.TRUE.equals(isFirstUse)) {
+            throw new IllegalArgumentException("请求重复提交");
+        }
+
+        return (String) data.get("password");
+    }
+
+    public String hashPassword(String hashedPassword) {
+        return passwordEncoder.encode(hashedPassword);
+    }
+
+    public boolean verifyPassword(String storedHash, String hashedPassword) {
+        return passwordEncoder.matches(hashedPassword, storedHash);
+    }
+}
+```
+
+</TabItem>
+<TabItem value="password-springboot-controller" label="Controller">
+
+```java
+package com.example.auth.controller;
+
+import com.example.auth.model.EncryptedPayload;
+import com.example.auth.repository.UserRepository;
+import com.example.auth.service.PasswordService;
+import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+import java.util.Map;
+
+@RestController
+@RequiredArgsConstructor
+@RequestMapping("/api/auth")
+public class AuthController {
+
+    public record RegisterRequest(String email, boolean agreeTerms, EncryptedPayload password) {}
+
+    public record LoginRequest(String username, EncryptedPayload password, boolean remember) {}
+
+    private final PasswordService passwordService;
+    private final UserRepository userRepository;
+
+    @PostMapping("/register")
+    public ResponseEntity<Map<String, Object>> register(@RequestBody RegisterRequest request) {
+        String passwordHash;
+        try {
+            passwordHash = passwordService.hashPassword(passwordService.resolvePassword(request.password()));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        }
+
+        userRepository.create(request.email(), passwordHash);
+        return ResponseEntity.ok(Map.of("success", true));
+    }
+
+    @PostMapping("/login")
+    public ResponseEntity<Map<String, Object>> login(@RequestBody LoginRequest request) {
+        String hashedPassword;
+        try {
+            hashedPassword = passwordService.resolvePassword(request.password());
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        }
+
+        String storedHash = userRepository.findPasswordHashByUsername(request.username());
+        if (storedHash == null || !passwordService.verifyPassword(storedHash, hashedPassword)) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                    .body(Map.of("success", false, "message", "账号或密码错误"));
+        }
+
+        // 此处生成认证 token 并返回
+        return ResponseEntity.ok(Map.of("success", true));
+    }
+}
+```
+
+</TabItem>
+</Tabs>
+
+</TabItem>
+<TabItem value="password-django" label="Django">
+
+:::info[依赖安装]
+```bash
+pip install "django[argon2]"
+```
+:::
+
+<Tabs>
+<TabItem value="password-django-services" label="Services">
+
+```python
+# settings.py
+PASSWORD_HASHERS = [
+    "django.contrib.auth.hashers.Argon2PasswordHasher",  # 需位于首位，make_password 使用首位哈希器
+]
+```
+
+```python
+# services.py，与 EncryptionService 位于同一文件
+import time
+
+from django.contrib.auth.hashers import check_password, make_password
+from django.core.cache import cache
+
+MAX_CLOCK_SKEW_SECONDS = 60
+
+
+class PasswordService:
+    def __init__(self, encryption_service: EncryptionService):
+        self.encryption_service = encryption_service
+
+    # 解密并校验密码字段，返回可用于 Argon2id 计算的哈希值
+    def resolve_password(self, payload: dict) -> str:
+        data = self.encryption_service.decrypt_client_data(
+            payload['encryptedAesKey'], payload['encryptedData'], payload['iv']
+        )
+
+        if abs(int(time.time()) - data['timestamp']) > MAX_CLOCK_SKEW_SECONDS:
+            raise ValueError('请求已过期')
+
+        # add 仅在键不存在时写入，返回 False 说明 nonce 已被使用
+        if not cache.add(f"password:nonce:{data['nonce']}", 1, MAX_CLOCK_SKEW_SECONDS):
+            raise ValueError('请求重复提交')
+
+        return data['password']
+
+    @staticmethod
+    def hash_password(hashed_password: str) -> str:
+        return make_password(hashed_password)
+
+    @staticmethod
+    def verify_password(stored_hash: str, hashed_password: str) -> bool:
+        return check_password(hashed_password, stored_hash)
+```
+
+</TabItem>
+<TabItem value="password-django-views" label="Views">
+
+```python
+import json
+
+from django.http import JsonResponse
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_http_methods
+
+from .models import User
+from .services import EncryptionService, PasswordService
+
+password_service = PasswordService(EncryptionService())
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def register(request):
+    """邮箱注册"""
+    try:
+        body = json.loads(request.body)
+        hashed_password = password_service.resolve_password(body.get('password'))
+        password_hash = PasswordService.hash_password(hashed_password)
+    except Exception:
+        return JsonResponse({'success': False, 'message': '注册请求无效'}, status=400)
+
+    User.objects.create(email=body.get('email'), password_hash=password_hash)
+    return JsonResponse({'success': True})
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def login(request):
+    """用户名密码登录"""
+    try:
+        body = json.loads(request.body)
+        hashed_password = password_service.resolve_password(body.get('password'))
+    except Exception:
+        return JsonResponse({'success': False, 'message': '登录请求无效'}, status=400)
+
+    stored_hash = (
+        User.objects
+        .filter(username=body.get('username'))
+        .values_list('password_hash', flat=True)
+        .first()
+    )
+    if stored_hash is None or not PasswordService.verify_password(stored_hash, hashed_password):
+        return JsonResponse({'success': False, 'message': '账号或密码错误'}, status=401)
+
+    # 此处生成认证 token 并返回
+    return JsonResponse({'success': True})
+```
+
+</TabItem>
+</Tabs>
+
+</TabItem>
+<TabItem value="password-laravel" label="Laravel">
+
+:::info[依赖安装]
+在 `.env` 中设置 `HASH_DRIVER=argon2id`，`Hash::make` 与 `Hash::check` 即使用 Argon2id。
+:::
+
+<Tabs>
+<TabItem value="password-laravel-service" label="Service">
+
+```php
+<?php
+
+namespace App\Services;
+
+use Exception;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Hash;
+
+class PasswordService
+{
+    private const MAX_CLOCK_SKEW_SECONDS = 60;
+
+    public function __construct(private readonly EncryptionService $encryptionService)
+    {
+    }
+
+    // 解密并校验密码字段，返回可用于 Argon2id 计算的哈希值
+    public function resolvePassword(array $payload): string
+    {
+        $data = $this->encryptionService->decryptClientData(
+            $payload['encryptedAesKey'],
+            $payload['encryptedData'],
+            $payload['iv'],
+        );
+
+        if (abs(time() - $data['timestamp']) > self::MAX_CLOCK_SKEW_SECONDS) {
+            throw new Exception('请求已过期');
+        }
+
+        // add 仅在键不存在时写入，返回 false 说明 nonce 已被使用
+        if (!Cache::add('password:nonce:' . $data['nonce'], 1, self::MAX_CLOCK_SKEW_SECONDS)) {
+            throw new Exception('请求重复提交');
+        }
+
+        return $data['password'];
+    }
+
+    public function hashPassword(string $hashedPassword): string
+    {
+        return Hash::make($hashedPassword);
+    }
+
+    public function verifyPassword(string $storedHash, string $hashedPassword): bool
+    {
+        return Hash::check($hashedPassword, $storedHash);
+    }
+}
+```
+
+</TabItem>
+<TabItem value="password-laravel-controller" label="Controller">
+
+```php
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\User;
+use App\Services\PasswordService;
+use Exception;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+
+class AuthController extends Controller
+{
+    public function __construct(private readonly PasswordService $passwordService)
+    {
+    }
+
+    public function register(Request $request): JsonResponse
+    {
+        try {
+            $hashedPassword = $this->resolvePassword($request);
+            $passwordHash = $this->passwordService->hashPassword($hashedPassword);
+        } catch (Exception) {
+            return response()->json(['success' => false, 'message' => '注册请求无效'], 400);
+        }
+
+        User::create([
+            'email' => $request->input('email'),
+            'password_hash' => $passwordHash,
+        ]);
+
+        return response()->json(['success' => true]);
+    }
+
+    public function login(Request $request): JsonResponse
+    {
+        try {
+            $hashedPassword = $this->resolvePassword($request);
+        } catch (Exception) {
+            return response()->json(['success' => false, 'message' => '登录请求无效'], 400);
+        }
+
+        $user = User::where('username', $request->input('username'))->first();
+        if ($user === null || !$this->passwordService->verifyPassword($user->password_hash, $hashedPassword)) {
+            return response()->json(['success' => false, 'message' => '账号或密码错误'], 401);
+        }
+
+        // 此处生成认证 token 并返回
+        return response()->json(['success' => true]);
+    }
+
+    private function resolvePassword(Request $request): string
+    {
+        $payload = $request->validate([
+            'password' => 'required|array',
+            'password.encryptedAesKey' => 'required|string',
+            'password.encryptedData' => 'required|string',
+            'password.iv' => 'required|string',
+        ]);
+
+        return $this->passwordService->resolvePassword($payload['password']);
+    }
+}
+```
+
+</TabItem>
+</Tabs>
+
+</TabItem>
+<TabItem value="password-aspnet" label="ASP.NET Core">
+
+:::info[依赖安装]
+```bash
+dotnet add package Konscious.Security.Cryptography.Argon2
+dotnet add package StackExchange.Redis
+```
+
+.NET 标准库未提供 Argon2，示例使用 `Konscious.Security.Cryptography.Argon2`，该库不输出 PHC 格式，需按 `$argon2id$v=19$m=19456,t=2,p=1$盐$哈希` 的结构自行拼接。使用前需在 `Program.cs` 中注册 `PasswordService` 与 `IUserRepository` 的实现。
+:::
+
+<Tabs>
+<TabItem value="password-aspnet-service" label="Service">
+
+```csharp
+using Konscious.Security.Cryptography;
+using StackExchange.Redis;
+
+namespace EncryptionApi.Services
+{
+    public record PasswordPayload(string Password, long Timestamp, string Nonce);
+
+    public interface IUserRepository
+    {
+        Task CreateAsync(string email, string passwordHash);
+
+        Task<string?> FindPasswordHashByUsernameAsync(string username);
+    }
+
+    public class PasswordService
+    {
+        private const long MaxClockSkewSeconds = 60;
+
+        private static readonly IDatabase Cache = ConnectionMultiplexer
+            .Connect("localhost")
+            .GetDatabase();
+
+        private readonly EncryptionService _encryptionService;
+
+        public PasswordService(EncryptionService encryptionService)
+        {
+            _encryptionService = encryptionService;
+        }
+
+        // 解密并校验密码字段，返回可用于 Argon2id 计算的哈希值
+        public async Task<string> ResolvePasswordAsync(EncryptedRequest payload)
+        {
+            var data = _encryptionService.DecryptClientData<PasswordPayload>(
+                payload.EncryptedAesKey, payload.EncryptedData, payload.Iv);
+
+            var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            if (Math.Abs(now - data.Timestamp) > MaxClockSkewSeconds)
+            {
+                throw new InvalidOperationException("请求已过期");
+            }
+
+            // NotExists 保证并发下只有一个请求写入成功，写入失败的请求即为重放
+            var expiry = TimeSpan.FromSeconds(MaxClockSkewSeconds);
+            var isFirstUse = await Cache.StringSetAsync(
+                $"password:nonce:{data.Nonce}", "1", expiry, When.NotExists);
+            if (!isFirstUse)
+            {
+                throw new InvalidOperationException("请求重复提交");
+            }
+
+            return data.Password;
+        }
+
+        public static string HashPassword(string hashedPassword)
+        {
+            var salt = RandomNumberGenerator.GetBytes(16);
+            var hash = ComputeArgon2id(hashedPassword, salt, 19456, 2, 1);
+            return $"$argon2id$v=19$m=19456,t=2,p=1${ToPhcBase64(salt)}${ToPhcBase64(hash)}";
+        }
+
+        // 按 PHC 串中记录的参数与盐重新计算，再做常量时间比对
+        public static bool VerifyPassword(string storedHash, string hashedPassword)
+        {
+            var parts = storedHash.Split('$', StringSplitOptions.RemoveEmptyEntries);
+            var parameters = parts[2]
+                .Split(',')
+                .Select(item => item.Split('='))
+                .ToDictionary(item => item[0], item => int.Parse(item[1]));
+
+            var salt = FromPhcBase64(parts[3]);
+            var expectedHash = FromPhcBase64(parts[4]);
+            var actualHash = ComputeArgon2id(
+                hashedPassword, salt, parameters["m"], parameters["t"], parameters["p"]);
+
+            return CryptographicOperations.FixedTimeEquals(actualHash, expectedHash);
+        }
+
+        private static byte[] ComputeArgon2id(
+            string hashedPassword, byte[] salt, int memoryKb, int iterations, int parallelism)
+        {
+            using var argon2 = new Argon2id(Encoding.UTF8.GetBytes(hashedPassword))
+            {
+                Salt = salt,
+                MemorySizeKb = memoryKb,
+                Iterations = iterations,
+                DegreeOfParallelism = parallelism
+            };
+            return argon2.GetBytes(32);
+        }
+
+        private static string ToPhcBase64(byte[] bytes) => Convert.ToBase64String(bytes).TrimEnd('=');
+
+        private static byte[] FromPhcBase64(string value) =>
+            Convert.FromBase64String(value.PadRight(value.Length + (4 - value.Length % 4) % 4, '='));
+    }
+}
+```
+
+</TabItem>
+<TabItem value="password-aspnet-controller" label="Controller">
+
+```csharp
+using EncryptionApi.Services;
+using Microsoft.AspNetCore.Mvc;
+
+namespace EncryptionApi.Controllers
+{
+    [ApiController]
+    [Route("api/auth")]
+    public class AuthController : ControllerBase
+    {
+        private readonly PasswordService _passwordService;
+        private readonly IUserRepository _userRepository;
+
+        public AuthController(PasswordService passwordService, IUserRepository userRepository)
+        {
+            _passwordService = passwordService;
+            _userRepository = userRepository;
+        }
+
+        [HttpPost("register")]
+        public async Task<IActionResult> Register([FromBody] RegisterRequest request)
+        {
+            string passwordHash;
+            try
+            {
+                var hashedPassword = await _passwordService.ResolvePasswordAsync(request.Password);
+                passwordHash = PasswordService.HashPassword(hashedPassword);
+            }
+            catch (Exception)
+            {
+                return BadRequest(new { success = false, message = "注册请求无效" });
+            }
+
+            await _userRepository.CreateAsync(request.Email, passwordHash);
+            return Ok(new { success = true });
+        }
+
+        [HttpPost("login")]
+        public async Task<IActionResult> Login([FromBody] LoginRequest request)
+        {
+            string hashedPassword;
+            try
+            {
+                hashedPassword = await _passwordService.ResolvePasswordAsync(request.Password);
+            }
+            catch (Exception)
+            {
+                return BadRequest(new { success = false, message = "登录请求无效" });
+            }
+
+            var storedHash = await _userRepository.FindPasswordHashByUsernameAsync(request.Username);
+            if (storedHash is null || !PasswordService.VerifyPassword(storedHash, hashedPassword))
+            {
+                return Unauthorized(new { success = false, message = "账号或密码错误" });
+            }
+
+            // 此处生成认证 token 并返回
+            return Ok(new { success = true });
+        }
+    }
+
+    public record RegisterRequest(string Email, bool AgreeTerms, EncryptedRequest Password);
+
+    public record LoginRequest(string Username, EncryptedRequest Password, bool Remember);
+}
+```
+
+</TabItem>
+</Tabs>
+
+</TabItem>
+</Tabs>
+
 ## 性能优化
 
 ### 密钥复用策略
@@ -1599,6 +2505,7 @@ export const fetchSensitiveData = async () => {
 | **重放攻击 (Replay)** | 恶意第三方拦截合法密文并重复发送给服务端 | 在加密明文中添加**时间戳（Timestamp）**与**随机序列（Nonce）**，服务端丢弃超出时间窗口（如 1 分钟）或重复使用的请求 |
 | **内存及文件缓存泄露** | RSA 私钥在后端容器内存常驻，或直接写入磁盘配置文件 | 生产环境不硬编码私钥，通过环境变量或密钥管理产品（如 HSM、Vault）注入并定期轮换 |
 | **IV 密钥复用风险** | 同一 AES 密钥加密不同数据时复用了相同 IV，安全性下降 | 每次加密都应通过安全随机源生成新的 12 字节 IV（前端对应 `crypto.getRandomValues`） |
+| **传输哈希被直接使用** | 浏览器端生成的密码哈希值可直接用于登录，泄露后与密码泄露等价 | 哈希值不写入日志，服务端收到后必须再做 Argon2id 才能入库，不得直接保存 |
 
 ## 参考资料
 

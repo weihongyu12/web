@@ -168,7 +168,7 @@ description: 前端架构指南与总览，涵盖 Next.js、React、Vue 等多�
 | [async-es](https://caolan.github.io/async/v3/)                                   | 异步函数功能函数，提供类似 map、reduce、filter 等功能，同时提供 parallel、series、waterfall、queue 等常见的异步控制流 |
 | [autosuggest-highlight](https://github.com/moroshko/autosuggest-highlight)       | 自动建议高亮工具，用于在搜索建议中高亮匹配的文本部分                                                         |
 | [axios](https://axios-http.com/)                                                 | HTTP 客户端，XmlHttpRequest API 的封装                                                    |
-| [crypto-js](http://github.com/brix/crypto-js)                                    | 实现 MD5、SHA1、RSA 等常用加密算法                                                            |
+| ~~[crypto-js](http://github.com/brix/crypto-js)~~                                    | 实现 MD5、SHA1、RSA 等常用加密算法                                                            |
 | [date-fns](https://date-fns.org/)                                                | 日期/时间处理函数，提供时间日期格式化、计算操作等功能                                                        |
 | [dompurify](https://www.npmjs.com/package/dompurify)                             | 适用于 DOM 的 XSS 清理器，用于防御针对 HTML 的 XSS 攻击                                             |
 | [es-toolkit](https://es-toolkit.dev/zh_hans/)                                    | JavaScript 工具库，Lodash 的现代化替代品                                                      |

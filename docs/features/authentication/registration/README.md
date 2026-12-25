@@ -146,9 +146,10 @@ sequenceDiagram
     System->>System: 表单校验（邮箱格式、密码强度）
 
     alt 校验通过
+        System->>System: 浏览器端对密码做哈希，再将哈希值、时间戳、随机数加密后发送
         System->>DB: 检查邮箱是否已注册
         alt 邮箱未注册
-            System->>System: 密码加密（bcrypt/argon2）
+            System->>System: 解密并校验时间戳与随机数，对密码哈希值做 Argon2id
             System->>DB: 创建用户账户
             System->>Email: 发送验证邮件（可选）
             DB-->>System: 返回新用户ID
@@ -185,6 +186,7 @@ import {
 } from '@/components/ui/form';
 import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
+import { encryptPasswordForServer } from '@/utils/crypto';
 
 const passwordTester = new PasswordStrength();
 
@@ -293,7 +295,9 @@ function RegistrationForm() {
         body: JSON.stringify({
           method: 'email',
           source: 'web',
-          ...data,
+          email: data.email,
+          agreeTerms: data.agreeTerms,
+          password: await encryptPasswordForServer(data.password),
         }),
       });
 
@@ -493,7 +497,7 @@ export default RegistrationForm;
 
 ### 3. 技术与安全性指南
 
-- **密码安全管理**：集成 `tai-password-strength`，通过进度条与颜色实时反馈强度，弱密码禁止提交，客户端预校验与服务端校验配合。
+- **密码安全管理**：集成 `tai-password-strength`，通过进度条与颜色实时反馈强度，弱密码禁止提交；密码在浏览器端经哈希后加密传输，服务端不接触密码明文，因此密码强度只能在前端校验。
 - **数据合规**：遵循最小化收集原则，确保隐私政策透明，提供用户信息删除、绑定管理与撤销授权接口。
 - **性能监控**：追踪各注册方式的转化漏斗，监控接口响应时间与自动注册成功率，异常时触发邮箱注册降级。
 

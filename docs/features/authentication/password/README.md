@@ -51,6 +51,7 @@ sequenceDiagram
     UI->>Form: 处理提交（防止重复提交）
     
     alt 表单验证通过
+        Form->>Form: 对密码做哈希，再将哈希值、时间戳、随机数加密
         Form->>Server: 发送登录请求
         Server-->>Form: 返回登录结果
 
@@ -82,6 +83,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
+import { encryptPasswordForServer } from '@/utils/crypto';
 
 const loginSchema = z.object({
   username: z.string()
@@ -140,7 +142,11 @@ function LoginForm() {
       const response = await fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(values),
+        body: JSON.stringify({
+          username: values.username,
+          password: await encryptPasswordForServer(values.password),
+          remember: values.remember,
+        }),
       });
       if (!response.ok) {
         throw new Error('登录失败');
@@ -282,6 +288,7 @@ export default LoginForm;
 - **密码管理器兼容**：设置 `autoComplete="username"` 与 `autoComplete="current-password"`，并添加 `required` 属性，便于浏览器识别并提示保存/自动填充
 - **凭据存储**：基于 Credential Management API（需 HTTPS），勾选自动登录后将凭据交由浏览器管理
 - **防重复提交**：登录按钮在请求期间处于 `disabled` 状态，避免重复提交
+- **密码传输**：密码在浏览器端经 PBKDF2-SHA256 哈希后再通过混合加密传输，服务端不接触密码明文，详见[敏感数据加密](/docs/features/encrypt/)
 
 ### 无障碍与移动端优化 (a11y)
 
