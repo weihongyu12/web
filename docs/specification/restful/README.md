@@ -2,7 +2,7 @@
 sidebar_position: 5
 toc_min_heading_level: 2
 toc_max_heading_level: 5
-description: RESTful API 设计规范，统一前后端接口标准，支持 Spring Boot、Laravel、Django 等主流框架
+description: RESTful API 设计规范，统一前后端接口标准，支持 Spring Boot、Laravel、FastAPI 等主流框架
 ---
 
 # RESTful API 规范
@@ -12,7 +12,7 @@ description: RESTful API 设计规范，统一前后端接口标准，支持 Spr
 
 - Java + [Spring Boot](https://spring.io/projects/spring-boot)
 - PHP + [Laravel](https://laravel.com/)
-- Python + [Django](https://www.djangoproject.com/)
+- Python + [FastAPI](https://fastapi.tiangolo.com/)
 - C# + [ASP.NET Core](https://dotnet.microsoft.com/zh-cn/apps/aspnet)
 - Ruby + [Ruby on Rails](https://rubyonrails.org/)
 :::

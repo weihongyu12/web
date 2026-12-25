@@ -829,89 +829,93 @@ public class EncryptionApplication {
 </Tabs>
 </TabItem>
 
-<TabItem value="django" label="Django">
+<TabItem value="fastapi" label="FastAPI">
+
+:::info[依赖安装]
+```bash
+pip install cryptography
+```
+:::
+
 <Tabs>
-<TabItem value="views" label="Views">
+<TabItem value="router" label="Router">
 
 ```python
-import json
+# encryption.py
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
+from typing import Annotated
 
-from django.http import JsonResponse
-from django.views.decorators.csrf import csrf_exempt
-from django.views.decorators.http import require_http_methods
+from fastapi import APIRouter, Header
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
 from .services import EncryptionService
 
 logger = logging.getLogger(__name__)
+router = APIRouter(prefix='/api')
 
 # 全局加密服务实例
 encryption_service = EncryptionService()
 
-@require_http_methods(["GET"])
-def get_server_public_key(request):
+
+class EncryptedPayload(BaseModel):
+    encrypted_aes_key: str = Field(alias='encryptedAesKey')
+    encrypted_data: str = Field(alias='encryptedData')
+    iv: str
+
+
+@router.get('/server-public-key')
+def get_server_public_key():
     """获取服务端 RSA 公钥"""
     try:
-        public_key = encryption_service.get_server_public_key()
-        return JsonResponse({'publicKey': public_key})
+        return {'publicKey': encryption_service.get_server_public_key()}
     except Exception as e:
         logger.error('获取服务器公钥失败: %s', e)
-        return JsonResponse({'error': '获取公钥失败'}, status=500)
+        return JSONResponse({'error': '获取公钥失败'}, status_code=500)
 
-@csrf_exempt
-@require_http_methods(["POST"])
-def receive_encrypted_data(request):
+
+@router.post('/secure-data')
+def receive_encrypted_data(payload: EncryptedPayload):
     """接收并解密前端数据"""
     try:
-        data = json.loads(request.body)
-        encrypted_aes_key = data.get('encryptedAesKey')
-        encrypted_data = data.get('encryptedData')
-        iv = data.get('iv')
-
-        if not all([encrypted_aes_key, encrypted_data, iv]):
-            return JsonResponse({'error': '缺少必要参数'}, status=400)
-
         business_data = encryption_service.decrypt_client_data(
-            encrypted_aes_key, encrypted_data, iv
+            payload.encrypted_aes_key, payload.encrypted_data, payload.iv
         )
 
-        return JsonResponse({
+        return {
             'success': True,
             'message': '数据接收成功',
-            'data': business_data
-        })
+            'data': business_data,
+        }
     except Exception as e:
         logger.error('解密前端数据失败: %s', e)
-        return JsonResponse({'success': False, 'message': '数据解密失败'}, status=400)
+        return JSONResponse({'success': False, 'message': '数据解密失败'}, status_code=400)
 
-@csrf_exempt
-@require_http_methods(["POST"])
-def send_encrypted_data(request):
+
+@router.post('/encrypted-response')
+def send_encrypted_data(
+    client_public_key: Annotated[str | None, Header(alias='x-client-public-key')] = None,
+):
     """发送加密数据给前端"""
-    try:
-        client_public_key = request.META.get('HTTP_X_CLIENT_PUBLIC_KEY')
-        if not client_public_key:
-            return JsonResponse({'error': '缺少客户端公钥'}, status=400)
+    if not client_public_key:
+        return JSONResponse({'error': '缺少客户端公钥'}, status_code=400)
 
+    try:
         response_data = {
-            'message': "这是来自服务器的敏感数据",
-            'timestamp': datetime.now().isoformat(),
-            'userInfo': {'id': 123, 'role': 'admin'}
+            'message': '这是来自服务器的敏感数据',
+            'timestamp': datetime.now(timezone.utc).isoformat(),
+            'userInfo': {'id': 123, 'role': 'admin'},
         }
 
-        encrypted_response = encryption_service.encrypt_data_for_client(
-            response_data, client_public_key
-        )
-
-        return JsonResponse(encrypted_response)
+        return encryption_service.encrypt_data_for_client(response_data, client_public_key)
     except Exception as e:
         logger.error('加密响应数据失败: %s', e)
-        return JsonResponse({'error': '服务器加密失败'}, status=500)
+        return JSONResponse({'error': '服务器加密失败'}, status_code=500)
 ```
 
 </TabItem>
-<TabItem value="services" label="Services">
+<TabItem value="service" label="Service">
 
 ```python
 import json
@@ -2056,114 +2060,180 @@ public class AuthController {
 </Tabs>
 
 </TabItem>
-<TabItem value="password-django" label="Django">
+<TabItem value="password-fastapi" label="FastAPI">
 
 :::info[依赖安装]
 ```bash
-pip install "django[argon2]"
+pip install argon2-cffi redis
 ```
+
+Argon2id 使用 `argon2-cffi` 的 `PasswordHasher`，`hash` 输出 PHC 格式字符串，`verify` 在密码不匹配时抛出 `VerifyMismatchError`；随机数去重使用 `redis-py` 的异步客户端 `redis.asyncio`，`set` 配合 `nx=True` 保证并发下只有一个请求写入成功。Argon2id 属于 CPU 密集计算，示例通过 `run_in_threadpool` 交给线程池执行，避免阻塞事件循环。使用前需在 `get_user_repository` 中返回项目实际的用户表访问实现。
 :::
 
 <Tabs>
-<TabItem value="password-django-services" label="Services">
+<TabItem value="password-fastapi-service" label="Service">
 
 ```python
-# settings.py
-PASSWORD_HASHERS = [
-    "django.contrib.auth.hashers.Argon2PasswordHasher",  # 需位于首位，make_password 使用首位哈希器
-]
+# schemas.py
+from pydantic import BaseModel, Field
+
+
+class EncryptedPayload(BaseModel):
+    encrypted_aes_key: str = Field(alias='encryptedAesKey')
+    encrypted_data: str = Field(alias='encryptedData')
+    iv: str
+
+
+class RegisterRequest(BaseModel):
+    email: str
+    agree_terms: bool = Field(alias='agreeTerms')
+    password: EncryptedPayload
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: EncryptedPayload
+    remember: bool
+
+
+# repository.py
+from typing import Protocol
+
+
+class UserRepository(Protocol):
+    async def create(self, email: str, password_hash: str) -> None: ...
+
+    async def find_password_hash_by_username(self, username: str) -> str | None: ...
 ```
 
 ```python
 # services.py，与 EncryptionService 位于同一文件
 import time
 
-from django.contrib.auth.hashers import check_password, make_password
-from django.core.cache import cache
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError
+from fastapi.concurrency import run_in_threadpool
+from redis.asyncio import Redis
+
+from .schemas import EncryptedPayload
 
 MAX_CLOCK_SKEW_SECONDS = 60
 
+# 参数取 OWASP 建议的最低配置：内存 19456 KiB、2 次迭代、并行度 1
+password_hasher = PasswordHasher(time_cost=2, memory_cost=19456, parallelism=1)
+
 
 class PasswordService:
-    def __init__(self, encryption_service: EncryptionService):
+    def __init__(self, encryption_service: EncryptionService, redis: Redis):
         self.encryption_service = encryption_service
+        self.redis = redis
 
     # 解密并校验密码字段，返回可用于 Argon2id 计算的哈希值
-    def resolve_password(self, payload: dict) -> str:
+    async def resolve_password(self, payload: EncryptedPayload) -> str:
         data = self.encryption_service.decrypt_client_data(
-            payload['encryptedAesKey'], payload['encryptedData'], payload['iv']
+            payload.encrypted_aes_key, payload.encrypted_data, payload.iv
         )
 
         if abs(int(time.time()) - data['timestamp']) > MAX_CLOCK_SKEW_SECONDS:
             raise ValueError('请求已过期')
 
-        # add 仅在键不存在时写入，返回 False 说明 nonce 已被使用
-        if not cache.add(f"password:nonce:{data['nonce']}", 1, MAX_CLOCK_SKEW_SECONDS):
+        # NX 保证并发下只有一个请求写入成功，返回 None 说明 nonce 已被使用
+        if not await self.redis.set(
+            f"password:nonce:{data['nonce']}", '1', ex=MAX_CLOCK_SKEW_SECONDS, nx=True
+        ):
             raise ValueError('请求重复提交')
 
         return data['password']
 
+    # Argon2id 为 CPU 密集计算，放入线程池执行，避免阻塞事件循环
     @staticmethod
-    def hash_password(hashed_password: str) -> str:
-        return make_password(hashed_password)
+    async def hash_password(hashed_password: str) -> str:
+        return await run_in_threadpool(password_hasher.hash, hashed_password)
 
     @staticmethod
-    def verify_password(stored_hash: str, hashed_password: str) -> bool:
-        return check_password(hashed_password, stored_hash)
+    async def verify_password(stored_hash: str, hashed_password: str) -> bool:
+        try:
+            return await run_in_threadpool(password_hasher.verify, stored_hash, hashed_password)
+        except VerifyMismatchError:
+            return False
 ```
 
 </TabItem>
-<TabItem value="password-django-views" label="Views">
+<TabItem value="password-fastapi-router" label="Router">
 
 ```python
-import json
+# dependencies.py
+from redis.asyncio import Redis
 
-from django.http import JsonResponse
-from django.views.decorators.csrf import csrf_exempt
-from django.views.decorators.http import require_http_methods
+from .encryption import encryption_service
+from .repository import UserRepository
+from .services import PasswordService
 
-from .models import User
-from .services import EncryptionService, PasswordService
-
-password_service = PasswordService(EncryptionService())
+# 复用提供公钥接口的 EncryptionService 实例，保证解密使用同一密钥对
+password_service = PasswordService(encryption_service, Redis.from_url('redis://localhost:6379'))
 
 
-@csrf_exempt
-@require_http_methods(["POST"])
-def register(request):
+def get_password_service() -> PasswordService:
+    return password_service
+
+
+def get_user_repository() -> UserRepository:
+    raise NotImplementedError
+```
+
+```python
+# auth.py
+from typing import Annotated
+
+from fastapi import APIRouter, Depends
+from fastapi.responses import JSONResponse
+
+from .dependencies import get_password_service, get_user_repository
+from .repository import UserRepository
+from .schemas import LoginRequest, RegisterRequest
+from .services import PasswordService
+
+router = APIRouter(prefix='/api/auth')
+
+
+@router.post('/register')
+async def register(
+    request: RegisterRequest,
+    password_service: Annotated[PasswordService, Depends(get_password_service)],
+    user_repository: Annotated[UserRepository, Depends(get_user_repository)],
+):
     """邮箱注册"""
     try:
-        body = json.loads(request.body)
-        hashed_password = password_service.resolve_password(body.get('password'))
-        password_hash = PasswordService.hash_password(hashed_password)
+        hashed_password = await password_service.resolve_password(request.password)
+        password_hash = await password_service.hash_password(hashed_password)
     except Exception:
-        return JsonResponse({'success': False, 'message': '注册请求无效'}, status=400)
+        return JSONResponse({'success': False, 'message': '注册请求无效'}, status_code=400)
 
-    User.objects.create(email=body.get('email'), password_hash=password_hash)
-    return JsonResponse({'success': True})
+    await user_repository.create(request.email, password_hash)
+    return {'success': True}
 
 
-@csrf_exempt
-@require_http_methods(["POST"])
-def login(request):
+@router.post('/login')
+async def login(
+    request: LoginRequest,
+    password_service: Annotated[PasswordService, Depends(get_password_service)],
+    user_repository: Annotated[UserRepository, Depends(get_user_repository)],
+):
     """用户名密码登录"""
     try:
-        body = json.loads(request.body)
-        hashed_password = password_service.resolve_password(body.get('password'))
+        hashed_password = await password_service.resolve_password(request.password)
     except Exception:
-        return JsonResponse({'success': False, 'message': '登录请求无效'}, status=400)
+        return JSONResponse({'success': False, 'message': '登录请求无效'}, status_code=400)
 
-    stored_hash = (
-        User.objects
-        .filter(username=body.get('username'))
-        .values_list('password_hash', flat=True)
-        .first()
+    stored_hash = await user_repository.find_password_hash_by_username(request.username)
+    verified = stored_hash is not None and await password_service.verify_password(
+        stored_hash, hashed_password
     )
-    if stored_hash is None or not PasswordService.verify_password(stored_hash, hashed_password):
-        return JsonResponse({'success': False, 'message': '账号或密码错误'}, status=401)
+    if not verified:
+        return JSONResponse({'success': False, 'message': '账号或密码错误'}, status_code=401)
 
     # 此处生成认证 token 并返回
-    return JsonResponse({'success': True})
+    return {'success': True}
 ```
 
 </TabItem>
